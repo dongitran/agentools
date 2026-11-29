@@ -82,7 +82,7 @@ cf-inspector watch --port 9229 \
   --max-events 50
 ```
 
-Use `log` for low-impact observation. It creates a non-pausing logpoint by embedding a conditional breakpoint expression that writes tagged `console.log` output through CDP. It streams JSON Lines and does not intentionally pause the inspectee.
+Use `log` for low-impact observation. It creates a non-pausing logpoint from a conditional breakpoint expression that reports each hit through a CDP binding (`Runtime.addBinding`), so nothing is written to the app's own stdout or log stream. It streams JSON Lines and never pauses the inspectee: while it is attached, V8 also skips `debugger` statements and exceptions. `--expr` and `--condition` see the frame's `this`, `arguments`, and locals, and each must be a single expression (no trailing `;`). Each event carries `value` (a string exactly as returned, or the JSON text of another value) and `type` (`typeof`); values longer than `--max-value-length` are cut inside the inspectee and marked `truncated` with their `originalLength`.
 
 ```bash
 cf-inspector log --port 9229 \
@@ -147,15 +147,6 @@ cf-inspector snapshot \
   --capture 'req.url, this.user'
 ```
 
-### `CF SSH permission was denied`
-
-The tunnel needs SSH. It is usually off per app while the space still allows it, and you may
-enable it yourself, so enable it and restart:
-
-```bash
-cf enable-ssh <app> && cf restart <app>
-```
-
 ### Mode 2: Existing inspector port
 
 Use this mode only when a Cloud Foundry tunnel is already listening locally. Open the tunnel with `cf-debugger` first by reading and following the `cf-debugger` skill. After the tunnel is ready, attach `cf-inspector` to the local port:
@@ -168,6 +159,47 @@ cf-inspector snapshot --port 9229 \
 
 Run live CF tunnel/debug commands directly when the task needs current runtime evidence and required credentials such as `SAP_EMAIL` and `SAP_PASSWORD` are already available. Never echo or persist credential values.
 
+### SSH errors in Mode 1
+
+The auto-tunnel needs SSH to the app. `cf-inspector` never enables SSH or restarts an app, and it
+has no `--allow-ssh-enable-restart` flag. cf-inspector 0.9.3 prints these cf-debugger failures as
+`Error: <message>` without the code, so recognize them by the message text shown in parentheses.
+
+- `SSH_NOT_ENABLED` (`SSH is disabled for <app>`): the app's own SSH flag is off while the space
+  still allows SSH. Enabling it needs a restart, which interrupts the app for everyone using it, so
+  ask the user before doing either. With their approval, run the command the message prints; with
+  `@saptools/cf-debugger` 0.3.1 or newer it already targets the app's API, org, and space:
+
+  ```bash
+  cf login -a <api> -o <org> -s <space> && cf enable-ssh <app> && cf restart <app>
+  ```
+
+  `cf login` prompts for credentials. Without a terminal, run `cf api <api>`, then `cf auth` with
+  `CF_USERNAME` and `CF_PASSWORD` set in its environment, then `cf target -o <org> -s <space>`,
+  and then the two commands.
+- `SSH_POLICY_DISABLED` (`SSH is disabled for space <space>` or `… for the whole Cloud Foundry
+  platform`): a space or platform policy blocks SSH. Do not enable or restart anything; a space or
+  org manager has to allow SSH for the space.
+- `SSH_PERMISSION_DENIED` (`CF SSH permission was denied`): `cf ssh-enabled` already reports SSH
+  as enabled (or could not verify it), so enabling it again does not help. Check that the user has
+  the Space Developer role and that the space allows SSH. Suggest a restart only if SSH was
+  enabled after the app last started, and only with the user's approval.
+- `SSH_STATE_UNKNOWN` (`cf ssh-enabled reported SSH as disabled for <app> without naming …` or
+  `Could not verify whether SSH is enabled for <app>`): nothing was changed, because the CLI could
+  not tell whether the app, its space, or the platform disables SSH (CF CLI v6 never says). Check
+  the space with the `cf space-ssh-allowed` command the message prints, or use CF CLI v7 or newer,
+  and ask the user before enabling SSH or restarting the app.
+
+### Tunnels left behind by Mode 1
+
+In cf-inspector 0.9.3, a Mode 1 command that a signal ends cleans up nothing. That happens when its
+terminal closes (`SIGHUP`) or on a second `Ctrl+C`, for any command, and already on the first
+`Ctrl+C` or a `SIGTERM` for `attach`, `check-breakpoint`, `eval`, `list-scripts`, and
+`list-targets`. Its cf-debugger tunnel keeps running, and its session record
+and credential-bearing `CF_HOME` stay on disk. The next Mode 1 run for the same app reuses that
+tunnel and does not remove it either. Find it with `cf-debugger list` and remove it with
+`cf-debugger stop --session-id <id>` once the debugging is done.
+
 ## Breakpoints And Mapping
 
 Write breakpoint locations as `file:line`, for example `dist/handler.js:42`. Rule for SAP CAP: do not set breakpoints on `.ts` source files unless the loaded scripts prove sourcemaps expose those `.ts` URLs; target the compiled `.js` path shown by `list-scripts` instead. Pass repeated `--bp` values to race several locations; the first matching pause wins for `snapshot`.
@@ -177,7 +209,7 @@ Use `--remote-root` when local source paths need anchoring to remote V8 script U
 ```bash
 --remote-root /home/vcap/app
 --remote-root 'regex:^/(home/vcap/app|example-root-.*)$'
---remote-root '/^\/home\/vcap\/app$/i'
+--remote-root 'regex:^/home/vcap/app$'
 ```
 
 The path mapper folds TypeScript and JavaScript runtime extensions, so a local `dist/foo.js` can match inspector URLs ending in `.js`, `.mjs`, or other loaded runtime extensions.
@@ -192,7 +224,9 @@ When a breakpoint does not bind:
 Before retrying, use `check-breakpoint` with the same file and
 `--remote-root`. `script-not-loaded` means the file/path mapping does not match
 any loaded script; `unbreakable` means the file is loaded but the exact line is
-not executable; `breakable` reports concrete locations across attached isolates.
+not executable, and each script's `movedTo` names the line V8 would bind a
+breakpoint to instead; `breakable` reports concrete locations across attached
+isolates. A script entry with `error` could not be checked.
 
 ```bash
 cf-inspector check-breakpoint --port 9229 --bp dist/handler.js:42
@@ -210,13 +244,15 @@ Use `--include-scopes` only when local scope expansion is needed. Scope capture 
 
 Use `--max-value-length <chars>` when values can be large. Default capture output is bounded, but captured object JSON can still contain sensitive data.
 
+Arrays longer than 1000 elements are read only as far as they are shown, but strings inside a shorter array or inside an object, and every property of an object, are read in full while the target is paused. For an array of large strings or an object with a huge number of keys, capture a narrower expression, such as `items.length`, `items.slice(0, 5)`, or `Object.keys(map).length`.
+
 Use `--stack-depth <n>` and `--stack-captures <expr,...>` for call stack questions. Stack depth is clamped by implementation.
 
 ## Conditions And Hit Counts
 
 Use `--condition <expr>` to gate `snapshot`, `watch`, or `log`. The expression runs in the paused frame or inspectee context. Invalid syntax should fail fast with `INVALID_EXPRESSION`.
 
-Use `--hit-count <n>` to skip early hits. It composes with `--condition` through logical AND.
+Use `--hit-count <n>` to skip early hits. It composes with `--condition` through logical AND. Counts start from zero on every run and are removed from the inspectee when the command ends. With `--hit-count`, `--condition` must be a single expression (no trailing `;`).
 
 ```bash
 cf-inspector snapshot --port 9229 \
@@ -232,7 +268,7 @@ Default command output is JSON except stream trailers:
 
 - `snapshot`, `exception`, `eval`, `list-scripts`, and `attach` print formatted JSON to stdout.
 - `log` and `watch` print one compact JSON object per event to stdout.
-- `log` and `watch` write a JSON summary trailer to stderr in JSON mode, such as `{"stopped":"max-events","emitted":3}`.
+- `log` and `watch` write a JSON summary trailer to stderr in JSON mode, such as `{"stopped":"max-events","emitted":3}`. `stopped` is `duration`, `max-events`, `signal`, `transport-closed` (the connection went, for example because the target exited), or `output-closed` (the reader of stdout went away, as with `| head -n 1`).
 - With `--ready-event`, `snapshot`, `watch`, `exception`, and `log` first write one versioned `{"event":"breakpoint-armed",...}` JSON line to stderr after arming. Treat it separately from stream summary trailers.
 - `eval` exits non-zero when JSON output contains `exceptionDetails`.
 
@@ -252,7 +288,8 @@ Common `CfInspectorError.code` values:
 - `INSPECTOR_DISCOVERY_FAILED`: `/json/list` did not expose a target.
 - `INSPECTOR_CONNECTION_FAILED`: WebSocket handshake or transport failed.
 - `TARGET_ALREADY_DEBUGGED`: another live local `cf-inspector` process owns the target; wait for it to finish.
-- `CDP_REQUEST_FAILED`: CDP method failed.
+- `CDP_REQUEST_FAILED`: CDP method failed. `Debugger.enable` fails only after 60 s without a new script, so a slow tunnel to a large app is waited out.
+- `ABORTED`: a signal stopped a one-shot command; SIGINT, SIGTERM, and SIGHUP all stop any command cleanly and close its tunnel.
 - `BREAKPOINT_NOT_HIT`: timeout while waiting for a matching pause.
 - `UNRELATED_PAUSE`: target paused elsewhere and strict mode was enabled.
 - `UNRELATED_PAUSE_TIMEOUT`: target stayed paused elsewhere until timeout.
